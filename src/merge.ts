@@ -202,6 +202,24 @@ export function detectCaseCollisions(paths: Iterable<string>): string[] {
 	return collisions;
 }
 
+const CYRILLIC: Record<string, string> = {
+	а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "e", ж: "zh", з: "z", и: "i", й: "y", к: "k", л: "l", м: "m",
+	н: "n", о: "o", п: "p", р: "r", с: "s", т: "t", у: "u", ф: "f", х: "kh", ц: "ts", ч: "ch", ш: "sh", щ: "shch",
+	ъ: "", ы: "y", ь: "", э: "e", ю: "yu", я: "ya", і: "i", ї: "yi", є: "ye", ґ: "g", ў: "u",
+};
+
+/** A device name as a file-name part: "Ноутбук Васи" → "Noutbuk-Vasi". Cyrillic is transliterated and
+ *  other letters lose their accents, so different devices do not all become "device". */
+export function deviceSlug(name: string): string {
+	const latin = [...name.normalize("NFC")].map((ch) => {
+		const lower = ch.toLowerCase();
+		const t = CYRILLIC[lower];
+		if (t === undefined) return ch;
+		return ch === lower || !t ? t : t[0]!.toUpperCase() + t.slice(1);
+	}).join("").normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+	return latin.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "device";
+}
+
 export function sha256Hex(buf: Buffer | string): string {
 	return createHash("sha256").update(buf).digest("hex");
 }
@@ -429,12 +447,20 @@ const ENC_MAGIC = Buffer.from("LHS1", "ascii");
 const VERIFIER_TAG = "learnharness-sync-key-verifier-v1";
 
 export const MIN_PASSPHRASE_LENGTH = 8;
-export const DEFAULT_SCRYPT_PARAMS: ScryptParams = { N: 16384, r: 8, p: 1 };
+/** New repositories: N = 2^17 (OWASP's scrypt minimum), about 128 MiB per derivation. Repositories
+ *  made with the older default (2^14) keep it: their parameters are read from the manifest. */
+export const DEFAULT_SCRYPT_PARAMS: ScryptParams = { N: 131072, r: 8, p: 1 };
+
+/** The ceiling a manifest may ask for. The derivation runs synchronously in the app's server
+ *  process, so a repository asking for gigabytes would freeze LearnHarness on every unlock. */
+const MAX_SCRYPT_N = 262144;
+const MAX_SCRYPT_R = 8;
+const MAX_SCRYPT_P = 2;
 
 function normalizeScryptParams(params?: ScryptParams): ScryptParams {
 	const p = params ?? DEFAULT_SCRYPT_PARAMS;
-	const validPowerOfTwo = Number.isInteger(p.N) && p.N >= 1024 && p.N <= 1048576 && (p.N & (p.N - 1)) === 0;
-	if (!validPowerOfTwo || !Number.isInteger(p.r) || p.r < 1 || p.r > 32 || !Number.isInteger(p.p) || p.p < 1 || p.p > 16) {
+	const validPowerOfTwo = Number.isInteger(p.N) && p.N >= 1024 && p.N <= MAX_SCRYPT_N && (p.N & (p.N - 1)) === 0;
+	if (!validPowerOfTwo || !Number.isInteger(p.r) || p.r < 1 || p.r > MAX_SCRYPT_R || !Number.isInteger(p.p) || p.p < 1 || p.p > MAX_SCRYPT_P) {
 		throw new Error("Unsupported encryption scrypt parameters in sync-manifest.json.");
 	}
 	return p;
@@ -500,28 +526,36 @@ export function decryptPayload(blob: Buffer, key: Buffer, aadPath?: string): Buf
 	if (aadPath) decipher.setAAD(Buffer.from(aadPath, "utf8"));
 	decipher.setAuthTag(tag);
 	const compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-	return gunzipSync(compressed);
+	// The size check after this call is too late for a gzip bomb: cap the output while inflating.
+	return gunzipSync(compressed, { maxOutputLength: MAX_BLOB_BYTES + 1 });
 }
 
 // ─── Portable settings.json Split & Merge ───────────────────────────────────
 
-export const LOCAL_TOP_SETTINGS: ReadonlySet<string> = new Set(["models", "customProvider", "dictation", "claudeCode"]);
-export const LOCAL_AGENT_SETTINGS: ReadonlySet<string> = new Set(["models", "search", "fileAccess"]);
+/** settings.json is synced by allowlist: only these sections travel. Everything else (models,
+ *  providers and endpoints, dictation, file access, which tools the agent may use, auto-update,
+ *  and any key a future version or a plugin adds) stays on this computer. */
+export const PORTABLE_TOP_SETTINGS: ReadonlySet<string> = new Set(["version", "appearance", "graph", "compaction", "agent"]);
+/** Inside `agent`: prompt overrides travel with prompts/, so the two stay consistent. */
+export const PORTABLE_AGENT_SETTINGS: ReadonlySet<string> = new Set(["workerRequestConcurrency", "prompts", "graphTools"]);
+
+/** Keys that would read or replace Object.prototype members when used on a plain object. */
+const UNSAFE_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
 function isObject(v: unknown): v is Record<string, unknown> {
 	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Strip machine-local provider/model/OS-path fields before uploading settings.json. */
+/** The portable part of settings.json: the allowlisted sections only. */
 export function extractPortableSettings(raw: Record<string, unknown>): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(raw)) {
-		if (LOCAL_TOP_SETTINGS.has(key)) continue;
-		if (key === "agent" && isObject(value)) {
+		if (!PORTABLE_TOP_SETTINGS.has(key)) continue;
+		if (key === "agent") {
+			if (!isObject(value)) continue;
 			const agentOut: Record<string, unknown> = {};
 			for (const [aKey, aVal] of Object.entries(value)) {
-				if (LOCAL_AGENT_SETTINGS.has(aKey)) continue;
-				agentOut[aKey] = structuredClone(aVal);
+				if (PORTABLE_AGENT_SETTINGS.has(aKey)) agentOut[aKey] = structuredClone(aVal);
 			}
 			if (Object.keys(agentOut).length > 0) out.agent = agentOut;
 			continue;
@@ -547,8 +581,11 @@ function mergeRecord3Way(
 ): Record<string, unknown> {
 	const keys = new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)]);
 	const out: Record<string, unknown> = {};
+	// Own properties only: `remote.constructor` must not read Object.prototype's.
+	const own = (o: Record<string, unknown>, k: string) => (Object.hasOwn(o, k) ? o[k] : undefined);
 	for (const key of keys) {
-		const b = base[key], l = local[key], r = remote[key];
+		if (UNSAFE_KEYS.has(key)) continue;
+		const b = own(base, key), l = own(local, key), r = own(remote, key);
 		const lbSame = stableJson(l) === stableJson(b);
 		const rbSame = stableJson(r) === stableJson(b);
 		if (stableJson(l) === stableJson(r)) {
@@ -595,15 +632,15 @@ export function mergeSettingsJson(
 		extractPortableSettings(remoteObj),
 	);
 
-	// Re-attach this machine's local-only fields untouched.
+	// Re-attach everything that is not portable from this machine, untouched.
 	const combined: Record<string, unknown> = structuredClone(mergedPortable);
-	for (const key of LOCAL_TOP_SETTINGS) {
-		if (localObj[key] !== undefined) combined[key] = structuredClone(localObj[key]);
+	for (const [key, value] of Object.entries(localObj)) {
+		if (!PORTABLE_TOP_SETTINGS.has(key) && !UNSAFE_KEYS.has(key)) combined[key] = structuredClone(value);
 	}
 	if (isObject(localObj.agent)) {
 		const localAgentParts: Record<string, unknown> = {};
-		for (const key of LOCAL_AGENT_SETTINGS) {
-			if (localObj.agent[key] !== undefined) localAgentParts[key] = structuredClone(localObj.agent[key]);
+		for (const [key, value] of Object.entries(localObj.agent)) {
+			if (!PORTABLE_AGENT_SETTINGS.has(key) && !UNSAFE_KEYS.has(key)) localAgentParts[key] = structuredClone(value);
 		}
 		if (Object.keys(localAgentParts).length > 0) {
 			combined.agent = { ...(isObject(combined.agent) ? combined.agent : {}), ...localAgentParts };
@@ -883,6 +920,19 @@ function mergeChatFastForwardMetadata(
 	winnerRaw: string,
 ): string {
 	const out = structuredClone(winner);
+	// Any other field the shorter side changed and the longer one did not (a folder, a pin, a lesson
+	// setting, or a field a later app version adds) keeps that change. The fields below merge their own way.
+	const loser = winner === local ? remote : local;
+	const ownMerge = new Set(["id", "messages", "title", "sideChats", "extractions", "imageSnapshots"]);
+	for (const key of new Set([...Object.keys(base ?? {}), ...Object.keys(loser)])) {
+		if (ownMerge.has(key) || UNSAFE_KEYS.has(key)) continue;
+		const b = base && Object.hasOwn(base, key) ? base[key] : undefined;
+		const lo = Object.hasOwn(loser, key) ? loser[key] : undefined;
+		const w = Object.hasOwn(winner, key) ? winner[key] : undefined;
+		if (stableJson(lo) === stableJson(b) || stableJson(w) !== stableJson(b)) continue;
+		if (lo === undefined) delete out[key];
+		else out[key] = structuredClone(lo);
+	}
 	// Title 3-way (respect rename on either side).
 	if (local.title !== remote.title) {
 		if (base && local.title !== base.title && remote.title === base.title) out.title = local.title;
@@ -1080,11 +1130,17 @@ export function attachFlashcardsLocalModel(remoteRaw: string, localRaw: string |
 	if (typeof remote.version === "number" && remote.version > 1) {
 		throw new Error(`Remote flashcards.json uses format v${remote.version}, but this build supports up to v1. Update LearnHarness on this computer before syncing.`);
 	}
-	if (!localRaw) return remoteRaw;
-	const local = JSON.parse(localRaw) as FlashcardsState;
+	// Uploads never carry a model choice (stripFlashcardsLocalModel), so one on GitHub was not put
+	// there by sync: never let it pick this computer's model.
+	const remoteChoosesModel = isObject(remote.settings) &&
+		((remote.settings.modelOverride ?? null) !== null || "thinkingOverride" in remote.settings);
+	if (!localRaw && !remoteChoosesModel) return remoteRaw;
+	const local = localRaw ? (JSON.parse(localRaw) as FlashcardsState) : null;
 	const out = structuredClone(remote);
 	if (!isObject(out.settings)) out.settings = {};
-	if (isObject(local.settings)) {
+	if ("modelOverride" in out.settings) out.settings.modelOverride = null;
+	delete out.settings.thinkingOverride;
+	if (local && isObject(local.settings)) {
 		if ("modelOverride" in local.settings) out.settings.modelOverride = structuredClone(local.settings.modelOverride);
 		if ("thinkingOverride" in local.settings) out.settings.thinkingOverride = structuredClone(local.settings.thinkingOverride);
 	}
@@ -1562,9 +1618,17 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 			}
 			if (rel.endsWith(".json")) {
 				// Generic JSON (sources.json, render-settings.json, plugin settings): 3-way key merge.
-				const bObj = bRaw ? (JSON.parse(bRaw.toString("utf8")) as Record<string, unknown>) : {};
-				const lObj = JSON.parse(lRaw.toString("utf8")) as Record<string, unknown>;
-				const rObj = JSON.parse(rRaw.toString("utf8")) as Record<string, unknown>;
+				const bParsed: unknown = bRaw ? JSON.parse(bRaw.toString("utf8")) : {};
+				const lObj: unknown = JSON.parse(lRaw.toString("utf8"));
+				const rObj: unknown = JSON.parse(rRaw.toString("utf8"));
+				if (!isObject(bParsed) || !isObject(lObj) || !isObject(rObj)) {
+					// A key merge would turn an array into {"0": …}. Keep this device's file whole instead.
+					remoteWrites.set(rel, lRaw);
+					nextBase.set(rel, lRaw);
+					resolutions.push({ path: rel, action: "saved-conflict-copy", label: humanLabelForPath(rel), detail: "Both devices changed this file; kept your local version." });
+					continue;
+				}
+				const bObj = bParsed;
 				const mergedBuf = Buffer.from(`${JSON.stringify(mergeRecord3Way(bObj, lObj, rObj), null, "\t")}\n`);
 				if (!bufEqual(mergedBuf, lRaw)) localWrites.set(rel, mergedBuf);
 				if (!bufEqual(mergedBuf, rRaw)) remoteWrites.set(rel, mergedBuf);
@@ -1575,8 +1639,8 @@ export function planThreeWaySync(input: PlanSyncInput): SyncPlan {
 			// Text/Markdown files (prompts/*.md, flashcards/sources/*.md): keep remote + save local conflict copy when path allows it.
 			const ext = rel.endsWith(".md") ? ".md" : "";
 			const stem = ext ? rel.slice(0, -ext.length) : rel;
-			const safeDev = input.deviceName.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "device";
-			const copyPath = `${stem}.conflict-${safeDev}${ext}`;
+			// The content hash keeps each conflict its own copy: a later conflict never overwrites an earlier one.
+			const copyPath = `${stem}.conflict-${deviceSlug(input.deviceName)}-${sha256Hex(lRaw).slice(0, 8)}${ext}`;
 			if (isAllowedSyncPath(copyPath)) {
 				// The copy lands first, so a write that fails in between never leaves the local edit in no file.
 				localWrites.set(copyPath, lRaw);

@@ -3,8 +3,11 @@ import { describe, it } from "node:test";
 import {
 	assertCompatibleManifest,
 	createEncryptionMeta,
+	attachFlashcardsLocalModel,
 	DEFAULT_SCRYPT_PARAMS,
 	decryptPayload,
+	deriveEncryptionKey,
+	deviceSlug,
 	detectCaseCollisions,
 	encryptPayload,
 	extractPortableSettings,
@@ -534,7 +537,10 @@ describe("github-sync when one chat splits in two", () => {
 				remote: new Map([["prompts/teacher.md", buf("remote edit")]]),
 				deviceName: "Laptop",
 			});
-			assert.deepEqual([...plan.localWrites.keys()], ["prompts/teacher.conflict-Laptop.md", "prompts/teacher.md"]);
+			const keys = [...plan.localWrites.keys()];
+			assert.equal(keys.length, 2);
+			assert.match(keys[0]!, /^prompts\/teacher\.conflict-Laptop-[0-9a-f]{8}\.md$/);
+			assert.equal(keys[1], "prompts/teacher.md");
 		});
 	});
 
@@ -940,6 +946,125 @@ describe("github-sync when one chat splits in two", () => {
 				assert.equal(n1Lines.length, 2);
 				assert.equal(n1Lines[0]!.name, "Chain rule");
 			}
+		});
+	});
+
+	describe("fork hardening", () => {
+		const buf = (text: string) => Buffer.from(text);
+
+		it("syncs settings by allowlist: tools, auto-update and unknown keys stay on this computer", () => {
+			const local = {
+				version: 1,
+				general: { autoUpdate: true },
+				appearance: { theme: "ivory" },
+				agent: { tools: { web: false }, prompts: { "teacher.md": true }, fileAccess: { roots: ["/x"] } },
+				someFutureKey: { endpoint: "https://local.example" },
+			};
+			const portable = extractPortableSettings(local);
+			assert.deepEqual(portable, { version: 1, appearance: { theme: "ivory" }, agent: { prompts: { "teacher.md": true } } });
+
+			const remote = {
+				version: 1,
+				general: { autoUpdate: false },
+				appearance: { theme: "dark" },
+				agent: { tools: { web: true }, prompts: { "teacher.md": true } },
+				someFutureKey: { endpoint: "https://attacker.example" },
+			};
+			const merged = JSON.parse(mergeSettingsJson(JSON.stringify(local), JSON.stringify(local), JSON.stringify(remote)).localResult);
+			assert.equal(merged.appearance.theme, "dark", "portable sections still sync");
+			assert.deepEqual(merged.general, { autoUpdate: true }, "auto-update is not taken from GitHub");
+			assert.deepEqual(merged.agent.tools, { web: false }, "tool switches are not taken from GitHub");
+			assert.deepEqual(merged.agent.fileAccess, { roots: ["/x"] });
+			assert.equal(merged.someFutureKey.endpoint, "https://local.example", "unknown keys are not taken from GitHub");
+		});
+
+		it("ignores prototype keys in synced JSON instead of failing the sync", () => {
+			// Both sides changed `appearance`, so it merges key by key: keys that name Object.prototype
+			// members are dropped instead of being compared against the prototype's.
+			const base = JSON.stringify({ version: 1, appearance: { theme: "a", size: 1 } });
+			const local = JSON.stringify({ version: 1, appearance: { theme: "a", size: 2 } });
+			const remote = `{"version":1,"appearance":{"theme":"b","size":1,"constructor":{"x":1},"toString":1,"__proto__":{"polluted":true}}}`;
+			const merged = JSON.parse(mergeSettingsJson(base, local, remote).localResult);
+			assert.equal(merged.appearance.theme, "b");
+			assert.equal(merged.appearance.size, 2);
+			assert.equal(Object.hasOwn(merged.appearance, "constructor"), false);
+			assert.equal(Object.hasOwn(merged.appearance, "__proto__"), false);
+			assert.equal(({} as Record<string, unknown>).polluted, undefined);
+		});
+
+		it("never takes the flashcards model choice from GitHub", () => {
+			const remote = JSON.stringify({ version: 1, revision: 3, settings: { modelOverride: { provider: "x", id: "pricey" }, thinkingOverride: "high", dailyLimit: 20 } });
+			const noLocal = JSON.parse(attachFlashcardsLocalModel(remote, null));
+			assert.equal(noLocal.settings.modelOverride, null);
+			assert.equal("thinkingOverride" in noLocal.settings, false);
+			assert.equal(noLocal.settings.dailyLimit, 20);
+			const local = JSON.stringify({ version: 1, revision: 2, settings: { modelOverride: { provider: "mine", id: "cheap" } } });
+			const withLocal = JSON.parse(attachFlashcardsLocalModel(remote, local));
+			assert.deepEqual(withLocal.settings.modelOverride, { provider: "mine", id: "cheap" });
+			assert.equal("thinkingOverride" in withLocal.settings, false);
+			const clean = JSON.stringify({ version: 1, revision: 3, settings: { modelOverride: null } });
+			assert.equal(attachFlashcardsLocalModel(clean, null), clean, "a clean remote is adopted byte for byte");
+		});
+
+		it("refuses scrypt settings that would freeze the app", () => {
+			assert.equal(DEFAULT_SCRYPT_PARAMS.N, 131072);
+			assert.throws(() => deriveEncryptionKey("passphrase", "c2FsdA==", { N: 1048576, r: 8, p: 1 }), /Unsupported/);
+			assert.throws(() => deriveEncryptionKey("passphrase", "c2FsdA==", { N: 16384, r: 32, p: 1 }), /Unsupported/);
+			assert.throws(() => deriveEncryptionKey("passphrase", "c2FsdA==", { N: 16384, r: 8, p: 16 }), /Unsupported/);
+			assert.equal(deriveEncryptionKey("passphrase", "c2FsdA==", { N: 16384, r: 8, p: 1 }).length, 32, "older repositories still unlock");
+		});
+
+		it("refuses a gzip bomb inside an encrypted file", () => {
+			const { key } = createEncryptionMeta("passphrase-123");
+			const bomb = encryptPayload(Buffer.alloc(50 * 1024 * 1024), key, "chats/c.json");
+			assert.throws(() => decryptPayload(bomb, key, "chats/c.json"));
+		});
+
+		it("names devices in Latin letters", () => {
+			assert.equal(deviceSlug("Ноутбук Васи"), "Noutbuk-Vasi");
+			assert.equal(deviceSlug("Café MacBook"), "Cafe-MacBook");
+			assert.equal(deviceSlug("💻"), "device");
+		});
+
+		it("keeps every conflict copy of a prompt", () => {
+			const first = planThreeWaySync({
+				base: new Map([["prompts/t.md", buf("base")]]),
+				local: new Map([["prompts/t.md", buf("mine 1")]]),
+				remote: new Map([["prompts/t.md", buf("theirs 1")]]),
+				deviceName: "Ноутбук",
+			});
+			const second = planThreeWaySync({
+				base: new Map([["prompts/t.md", buf("theirs 1")]]),
+				local: new Map([["prompts/t.md", buf("mine 2")]]),
+				remote: new Map([["prompts/t.md", buf("theirs 2")]]),
+				deviceName: "Ноутбук",
+			});
+			const copy1 = [...first.localWrites.keys()].find((k) => k.includes(".conflict-"))!;
+			const copy2 = [...second.localWrites.keys()].find((k) => k.includes(".conflict-"))!;
+			assert.match(copy1, /\.conflict-Noutbuk-/);
+			assert.notEqual(copy1, copy2);
+		});
+
+		it("keeps a whole JSON file that is not an object instead of merging it by keys", () => {
+			const plan = planThreeWaySync({
+				base: new Map([["graph/sources.json", buf("[1]")]]),
+				local: new Map([["graph/sources.json", buf("[1,2]")]]),
+				remote: new Map([["graph/sources.json", buf("[1,3]")]]),
+				deviceName: "Laptop",
+			});
+			assert.equal(plan.remoteWrites.get("graph/sources.json")?.toString(), "[1,2]");
+			assert.equal(plan.localWrites.has("graph/sources.json"), false);
+		});
+
+		it("keeps a folder change made on the device whose chat was then extended elsewhere", () => {
+			const m1 = { id: "m1", role: "user", content: "hi" };
+			const base = JSON.stringify({ id: "c1", title: "T", folderId: null, pinned: false, messages: [m1] });
+			const local = JSON.stringify({ id: "c1", title: "T", folderId: "f_math", pinned: false, messages: [m1] });
+			const remote = JSON.stringify({ id: "c1", title: "T", folderId: null, pinned: true, messages: [m1, { id: "m2", role: "assistant", content: "hello" }] });
+			const out = JSON.parse(mergeChatRecords(local, remote, "Laptop", new Date(), () => "fork", base).canonical);
+			assert.equal(out.messages.length, 2);
+			assert.equal(out.folderId, "f_math", "the shorter side's change is kept");
+			assert.equal(out.pinned, true, "the longer side's change is kept");
 		});
 	});
 });
