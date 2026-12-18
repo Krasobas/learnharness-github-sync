@@ -15,6 +15,9 @@ describe("github-sync GitHub API client", () => {
 		assert.deepEqual(parseRepoFullName("https://github.com/alice/learnharness-data.git"), { owner: "alice", repo: "learnharness-data" });
 		assert.throws(() => parseRepoFullName("not-a-repo"), GitHubApiError);
 		assert.throws(() => parseRepoFullName("https://ghp_secret@github.com/alice/data"), GitHubApiError);
+		assert.throws(() => parseRepoFullName("alice/.."), GitHubApiError);
+		assert.throws(() => parseRepoFullName("../user"), GitHubApiError);
+		assert.deepEqual(parseRepoFullName("alice/my.data"), { owner: "alice", repo: "my.data" });
 	});
 
 	it("handles Device Flow start + pending/slow_down/authorized poll sequence", async () => {

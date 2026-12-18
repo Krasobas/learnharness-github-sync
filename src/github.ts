@@ -269,7 +269,9 @@ function classifyError(status: number, bodyText: string, headers: Headers): GitH
 export function parseRepoFullName(input: string): { owner: string; repo: string } {
 	const trimmed = input.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
 	const parts = trimmed.split("/");
-	if (parts.length !== 2 || !/^[A-Za-z0-9._-]+$/.test(parts[0]!) || !/^[A-Za-z0-9._-]+$/.test(parts[1]!)) {
+	// A name of dots only ("..") would rewrite the API path (/repos/../user), so it is refused.
+	const valid = (part: string) => /^[A-Za-z0-9._-]+$/.test(part) && !/^\.+$/.test(part);
+	if (parts.length !== 2 || !valid(parts[0]!) || !valid(parts[1]!)) {
 		throw new GitHubApiError("validation", "Repository must be in owner/repo format (for example, yourname/learnharness-data).");
 	}
 	return { owner: parts[0]!, repo: parts[1]! };

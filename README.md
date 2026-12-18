@@ -1,5 +1,12 @@
 # GitHub Sync for LearnHarness
 
+> **Hardened fork** of [SmitMachhi/learnharness-github-sync](https://github.com/SmitMachhi/learnharness-github-sync).
+> It stops before syncs that look like accidents (a missing data folder, mass deletions, a rewritten history),
+> backs up what a pull replaces, and trusts less of what comes from GitHub. See
+> [release-notes/v0.2.3.md](release-notes/v0.2.3.md). Install it manually from a build of this repository:
+> catalog updates do not manage manual builds. Prefer a fine-grained token limited to the sync repository
+> over **Sign in with GitHub**, whose token can reach all your repositories, and turn on encryption.
+
 GitHub Sync keeps your LearnHarness lessons in your own private repo on GitHub. Start any lesson on your first computer and finish it on your second.
 
 https://github.com/user-attachments/assets/d05e9866-05c1-4dd3-b859-27f95333fd92
