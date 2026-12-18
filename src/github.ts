@@ -701,6 +701,54 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		return { commitSha: commitData.sha, treeSha: treeData.sha };
 	}
 
+	/** How `headSha` relates to `baseSha`: "ahead" or "identical" means head continues base's history.
+	 *  "unrelated" means GitHub no longer knows base (the history was rewritten and base collected). */
+	async function compareCommits(
+		owner: string,
+		repo: string,
+		baseSha: string,
+		headSha: string,
+		signal?: AbortSignal,
+	): Promise<"ahead" | "identical" | "behind" | "diverged" | "unrelated"> {
+		if (baseSha === headSha) return "identical";
+		let res: Response;
+		try {
+			res = await apiFetch(
+				`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}?per_page=1`,
+				{ signal },
+			);
+		} catch (error) {
+			if (error instanceof GitHubApiError && error.kind === "not-found") return "unrelated";
+			throw error;
+		}
+		const data = (await res.json()) as { status?: string };
+		if (data.status === "ahead" || data.status === "identical" || data.status === "behind" || data.status === "diverged") return data.status;
+		return "unrelated";
+	}
+
+	/** The first commit of `headSha`'s history, following first parents, with its message; null when
+	 *  the history is longer than `maxCommits`. */
+	async function rootCommit(
+		owner: string,
+		repo: string,
+		headSha: string,
+		signal?: AbortSignal,
+		maxCommits = 100,
+	): Promise<{ sha: string; message: string } | null> {
+		let sha = headSha;
+		for (let i = 0; i < maxCommits; i++) {
+			const res = await apiFetch(
+				`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(sha)}`,
+				{ signal },
+			);
+			const data = (await res.json()) as { message?: string; parents?: Array<{ sha?: string }> };
+			const parent = data.parents?.[0]?.sha;
+			if (!parent) return { sha, message: typeof data.message === "string" ? data.message : "" };
+			sha = parent;
+		}
+		return null;
+	}
+
 	/** True when `targetSha` is `headSha` or one of its ancestors. The walk stops at `stopSha`
 	 *  (a commit known to come before the target) and after `maxCommits` commits. */
 	async function commitReaches(
@@ -810,6 +858,8 @@ export function createGitHubClient(config: GitHubClientConfig) {
 		fetchBlobs,
 		commitChanges,
 		commitReaches,
+		compareCommits,
+		rootCommit,
 	};
 }
 

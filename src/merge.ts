@@ -1772,3 +1772,76 @@ function maybeRelinkJob(raw: Buffer, chatForks: ReadonlyMap<string, string>): Bu
 	} catch { /* keep as-is */ }
 	return null;
 }
+
+// ─── Mass-deletion guard ────────────────────────────────────────────────────
+
+export interface DeletionAlarm {
+	/** Same deletions, same fingerprint: the learner's approval covers exactly what they saw. */
+	readonly fingerprint: string;
+	readonly message: string;
+}
+
+/** A sync deletes this many files, and this share of what it knew, before it asks first. */
+export const MASS_DELETE_MIN_FILES = 10;
+export const MASS_DELETE_SHARE = 0.25;
+/** A whole folder emptied in one sync asks first once it held at least this many files. */
+export const EMPTIED_FOLDER_MIN_FILES = 3;
+
+/** Job files come and go with the app's own work; they never count towards an alarm. */
+function countsForAlarm(rel: string): boolean {
+	return !isJobPath(rel);
+}
+
+function topFolder(rel: string): string {
+	return rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : rel;
+}
+
+/**
+ * Whether a planned sync deletes so much that it is more likely an accident (a learning folder
+ * that went missing, a wiped disk, a rewritten repository) than the learner's own cleanup.
+ * `missingFolders`: synced top-level folders that do not exist on this device right now.
+ */
+export function assessDeletions(input: {
+	base: ReadonlyMap<string, Buffer>;
+	/** Deleted on GitHub because they are gone here. */
+	remoteDeletes: ReadonlySet<string>;
+	/** Deleted here because they are gone on GitHub. */
+	localDeletes: ReadonlySet<string>;
+	missingFolders: ReadonlySet<string>;
+}): DeletionAlarm | null {
+	const known = [...input.base.keys()].filter(countsForAlarm);
+	const reasons: string[] = [];
+	const flagged = new Set<string>();
+
+	const missingHit = [...input.missingFolders].sort().filter((folder) =>
+		[...input.remoteDeletes].some((rel) => countsForAlarm(rel) && topFolder(rel) === folder));
+	if (missingHit.length > 0) {
+		reasons.push(`the folder${missingHit.length > 1 ? "s" : ""} ${missingHit.map((f) => `${f}/`).join(", ")} ${missingHit.length > 1 ? "are" : "is"} missing on this computer`);
+		for (const rel of input.remoteDeletes) if (missingHit.includes(topFolder(rel))) flagged.add(`github:${rel}`);
+	}
+
+	for (const [side, deletes, where] of [
+		["github", input.remoteDeletes, "on GitHub"],
+		["here", input.localDeletes, "on this computer"],
+	] as const) {
+		const counted = [...deletes].filter(countsForAlarm);
+		const many = counted.length >= MASS_DELETE_MIN_FILES && counted.length >= known.length * MASS_DELETE_SHARE;
+		const emptied = new Set<string>();
+		for (const folder of new Set(counted.map(topFolder))) {
+			const inBase = known.filter((rel) => topFolder(rel) === folder);
+			if (inBase.length >= EMPTIED_FOLDER_MIN_FILES && inBase.every((rel) => deletes.has(rel))) emptied.add(folder);
+		}
+		if (!many && emptied.size === 0) continue;
+		reasons.push(emptied.size > 0
+			? `it would empty ${[...emptied].sort().map((f) => `${f}/`).join(", ")} ${where}`
+			: `it would delete ${counted.length} of ${known.length} files ${where}`);
+		for (const rel of counted) flagged.add(`${side}:${rel}`);
+	}
+
+	if (reasons.length === 0) return null;
+	const fingerprint = sha256Hex([...flagged].sort().join("\n")).slice(0, 16);
+	return {
+		fingerprint,
+		message: `Sync stopped before deleting anything: ${reasons.join("; ")}. If this is what you want, confirm it in Settings → GitHub Sync. Otherwise restore the files, then sync again.`,
+	};
+}

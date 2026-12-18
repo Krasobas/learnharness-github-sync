@@ -375,7 +375,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		disabled: () => Boolean(status?.busy),
 		async run() {
 			const current = status ?? (await refreshStatus());
-			if (!current?.connected || !current.repo || current.encryptionLocked || current.encryptionMismatch || current.publicRepoWarning || current.tokenInvalid) {
+			if (!current?.connected || !current.repo || current.encryptionLocked || current.encryptionMismatch || current.publicRepoWarning || current.safetyWarning || current.tokenInvalid) {
 				ctx.app.openSettings();
 				return;
 			}
@@ -518,6 +518,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				s.encryptionMismatch ? "mismatch" : "",
 				s.hadPlaintextCommits ? "hadplain" : "",
 				s.publicRepoWarning ? "pubwarn" : "",
+				s.safetyWarning ? `safety:${s.safetyWarning.fingerprint}` : "",
 				s.tokenInvalid ? "tokbad" : "",
 				s.gitPluginInstalled ? "gitwarn" : "",
 				s.busy ? "busy" : "",
@@ -588,7 +589,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 							? s.authMethod === "device" ? "Sign in again" : "Needs new token"
 							: s.encryptionLocked
 								? "Locked"
-								: s.encryptionMismatch || s.publicRepoWarning
+								: s.encryptionMismatch || s.publicRepoWarning || s.safetyWarning
 									? "Action needed"
 									: s.remoteAhead
 										? "Updates ready"
@@ -681,6 +682,32 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 						else setFeedback(err instanceof Error ? err.message : String(err), "err");
 					}
 				});
+			}
+
+			if (s.safetyWarning) {
+				const box = el("div", "lh-sync-banner");
+				box.append(el("p", "lh-sync-warn", s.safetyWarning.message));
+				box.append(el("p", "lh-sync-muted", "Before a pull changes files here, a copy of them goes to backups/ in this plugin's data folder."));
+				const slot = el("div");
+				box.append(slot);
+				ctx.ui.mountButton(slot, {
+					label: "Yes, sync this change",
+					variant: "outline",
+					disabled: s.busy,
+					onClick: async () => {
+						try {
+							const res = await ctx.call<SyncRunResult>("confirm-safety-stop");
+							await refreshStatus();
+							noteSyncResult(res);
+							setFeedback(res.message, res.warnings.length > 0 ? "warn" : "ok");
+						} catch (err) {
+							await refreshStatus();
+							if (status?.safetyWarning) setFeedback("", "ok");
+							else setFeedback(err instanceof Error ? err.message : String(err), "err");
+						}
+					},
+				}, { signal: childSignal });
+				card.append(box);
 			}
 
 			const primaryMsg = feedback || s.lastError || "";

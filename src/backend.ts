@@ -60,6 +60,7 @@ import {
 	createEncryptionMeta,
 	CURRENT_MANIFEST_VERSION,
 	decryptPayload,
+	assessDeletions,
 	detectCaseCollisions,
 	detectDataFormats,
 	encryptPayload,
@@ -125,6 +126,10 @@ export interface SyncState {
 	readonly lastWarnings: string[];
 	readonly lastResolutions: ResolutionNote[];
 	readonly sessionFreshness: Record<string, SessionFreshness>;
+	/** A sync stopped before a change that looks like an accident (mass deletion, rewritten history). */
+	readonly safetyWarning: { readonly message: string; readonly fingerprint: string } | null;
+	/** The fingerprint the learner confirmed: the next sync may go ahead with exactly that change. */
+	readonly safetyApproved: string | null;
 }
 
 interface StoredCredentials {
@@ -148,6 +153,25 @@ interface StoredCredentials {
 const PLAIN_REMOTE_MESSAGE = "This repository is now unencrypted on GitHub, while this device expects encryption.";
 /** Said when a repository is public and has not been confirmed for this device. */
 const PUBLIC_REPO_MESSAGE = "This repository is public, so anyone on GitHub can read your synced data.";
+
+/** A sync stopped before doing something that looks like an accident; the learner can confirm it. */
+class SafetyStopError extends Error {
+	readonly fingerprint: string;
+	constructor(message: string, fingerprint: string) {
+		super(message);
+		this.name = "SafetyStopError";
+		this.fingerprint = fingerprint;
+	}
+}
+
+/** The first commit of the new history an encryption switch writes (see the orphan commit message). */
+const ENCRYPTION_SWITCH_RE = /^(Enable|Disable) encryption \(/;
+
+/** At most this much is downloaded in one sync, so a huge repository cannot exhaust memory. */
+const MAX_PULL_BYTES = 1024 * 1024 * 1024;
+const MAX_PULL_FILES = 100_000;
+/** Pull backups kept in the plugin's data folder, newest first. */
+const PULL_BACKUPS_KEPT = 20;
 
 class PublicRepoError extends Error {
 	readonly repoFullName: string;
@@ -617,8 +641,10 @@ function runsThroughLink(learningDir: string, rel: string): boolean {
 
 /** Collect all allowlisted files from learningDirectory, skipping running jobs and damaged files safely.
  *  Links are never followed: each one is listed in `linkedPaths`. A folder that cannot be read stops the scan. */
-function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; warnings: string[]; skippedPaths: Set<string>; waitingJobs: Map<string, Buffer>; linkedPaths: Set<string> } {
+function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; warnings: string[]; skippedPaths: Set<string>; waitingJobs: Map<string, Buffer>; linkedPaths: Set<string>; missingFolders: Set<string> } {
 	const files = new Map<string, Buffer>();
+	/** Synced top-level folders that do not exist here: everything sync knew in them would read as deleted. */
+	const missingFolders = new Set<string>();
 	const warnings: string[] = [];
 	const skippedPaths = new Set<string>();
 	const linkedPaths = new Set<string>();
@@ -631,7 +657,7 @@ function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; w
 		catch (error) {
 			// A folder that is gone is empty. Any other failure says nothing about what is inside it.
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") return;
+			if (code === "ENOENT") return; // top-level synced folders are checked after the walk
 			throw new Error(`Could not read ${relPrefix || "the learning folder"} (${code ?? "unknown error"}). Sync stopped.`);
 		}
 		for (const entry of entries) {
@@ -675,11 +701,15 @@ function readLocalSnapshot(learningDir: string): { files: Map<string, Buffer>; w
 	}
 
 	walk(learningDir, "");
+	for (const folder of SYNCED_FOLDERS) {
+		try { fs.lstatSync(path.join(learningDir, folder)); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") missingFolders.add(folder); }
+	}
 	const collisions = detectCaseCollisions(files.keys());
 	if (collisions.length > 0) {
 		throw new Error(`Case-colliding filenames cannot be synced safely: ${collisions.join(", ")}`);
 	}
-	return { files, warnings, skippedPaths, waitingJobs, linkedPaths };
+	return { files, warnings, skippedPaths, waitingJobs, linkedPaths, missingFolders };
 }
 
 function toPortableUpload(rel: string, buf: Buffer): Buffer {
@@ -780,6 +810,8 @@ export function createSyncController(deps: SyncControllerDeps) {
 			lastWarnings: [],
 			lastResolutions: [],
 			sessionFreshness: {},
+			safetyWarning: null,
+			safetyApproved: null,
 		};
 	}
 
@@ -1223,6 +1255,26 @@ export function createSyncController(deps: SyncControllerDeps) {
 		}
 	}
 
+	/** Before a pull replaces or deletes files here, keep this device's copies of them, so a bad
+	 *  pull can always be undone by hand. Only the newest PULL_BACKUPS_KEPT backups are kept. */
+	function savePullBackup(writes: ReadonlyMap<string, Buffer>, deletes: ReadonlySet<string>, localFiles: ReadonlyMap<string, Buffer>): void {
+		const touched = [...writes.keys(), ...deletes].filter((rel) => {
+			const mine = localFiles.get(rel);
+			return mine !== undefined && !sameBytes(mine, writes.get(rel));
+		});
+		if (touched.length === 0) return;
+		const root = path.join(deps.dataDirectory, "backups");
+		const stamp = now().toISOString().replace(/[:.]/g, "-");
+		const backupDir = path.join(root, `pull-${stamp}-${randomUUID().slice(0, 8)}`);
+		for (const rel of touched) writeDurableFile(path.join(backupDir, ...rel.split("/")), localFiles.get(rel)!);
+		try {
+			const old = fs.readdirSync(root).filter((name) => name.startsWith("pull-")).sort().reverse().slice(PULL_BACKUPS_KEPT);
+			for (const name of old) fs.rmSync(path.join(root, name), { recursive: true, force: true });
+		} catch (error) {
+			console.error("[github-sync] could not prune old pull backups:", error);
+		}
+	}
+
 	/** Stock LearnHarness gives plugins no write hold, so sync checks for itself: no lesson
 	 *  running (isIdleFallback) and no job file still running. Background jobs do not mark
 	 *  their lesson busy, yet they write that lesson's chat when they finish. */
@@ -1449,6 +1501,25 @@ export function createSyncController(deps: SyncControllerDeps) {
 						allowEmpty: () => canBootstrapEmptyTree(state, loadedBase.meta.commitSha),
 					});
 
+					// GitHub's branch must continue the history this device last synced. If it does not (a
+					// force-push, a stolen token, a wiped repository), planning from it would read every file it
+					// lacks as deleted. Switching encryption on another device starts a new history by design.
+					const baseCommit = loadedBase.meta.commitSha;
+					if (baseCommit && head.commitSha !== baseCommit && !options.orphanReset) {
+						const relation = await gh.compareCommits(repo.owner, repo.repo, baseCommit, head.commitSha, signal);
+						const fingerprint = `history:${baseCommit}..${head.commitSha}`;
+						// Turning encryption on or off on a device starts a new history whose first commit says so.
+						// (A forged one gets past this check, but not past the deletion guard below.)
+						const continues = relation === "ahead" || relation === "identical" ||
+							(relation === "unrelated" && ENCRYPTION_SWITCH_RE.test((await gh.rootCommit(repo.owner, repo.repo, head.commitSha, signal))?.message ?? ""));
+						if (!continues && latestState.safetyApproved !== fingerprint) {
+							throw new SafetyStopError(
+								"Sync stopped: the history on GitHub was rewritten (it no longer continues what this computer last synced). Nothing was changed. If you rewrote it on purpose, confirm it in Settings → GitHub Sync; otherwise check the repository on GitHub.",
+								fingerprint,
+							);
+						}
+					}
+
 					let localKey = options.orphanReset?.key ?? (creds.encryptionKey ? Buffer.from(creds.encryptionKey, "base64") : undefined);
 					if (remoteManifest?.encryption?.enabled && !options.orphanReset && creds.pendingEncryptionKey &&
 						(!localKey || !verifyKeyMatchesMeta(localKey, remoteManifest.encryption))) {
@@ -1481,6 +1552,15 @@ export function createSyncController(deps: SyncControllerDeps) {
 
 					if (!options.orphanReset) {
 						const toFetch: Array<{ path: string; sha: string }> = [];
+						let treeBytes = 0, treeFiles = 0;
+						for (const [rel, entry] of tree.entries) {
+							if (rel === SYNC_MANIFEST_PATH || !isAllowedSyncPath(rel)) continue;
+							treeBytes += entry.size;
+							treeFiles++;
+						}
+						if (treeBytes > MAX_PULL_BYTES || treeFiles > MAX_PULL_FILES) {
+							throw new Error(`The repository on GitHub holds ${treeFiles} files (${Math.round(treeBytes / (1024 * 1024))} MiB), more than sync reads at once. Nothing was changed. Check the repository on GitHub.`);
+						}
 						for (const [rel, entry] of tree.entries) {
 							if (rel === SYNC_MANIFEST_PATH || !isAllowedSyncPath(rel)) continue;
 							if (entry.size > MAX_BLOB_BYTES) {
@@ -1524,7 +1604,13 @@ export function createSyncController(deps: SyncControllerDeps) {
 					throw new Error("Could not verify the current GitHub sync branch head.");
 				}
 
-				const { files: localFiles, warnings: scanWarnings, skippedPaths, waitingJobs, linkedPaths } = readLocalSnapshot(deps.learningDirectory);
+				const { files: localFiles, warnings: scanWarnings, skippedPaths, waitingJobs, linkedPaths, missingFolders } = readLocalSnapshot(deps.learningDirectory);
+				// On macOS and Windows "chats/A.json" and "chats/a.json" are one file: writing GitHub's would
+				// replace this device's without a merge.
+				const remoteCollisions = detectCaseCollisions(new Set([...localFiles.keys(), ...remoteFiles.keys()]));
+				if (remoteCollisions.length > 0) {
+					throw new Error(`Files on GitHub differ from files here only in letter case, which this computer cannot keep apart: ${remoteCollisions.slice(0, 5).join(", ")}. Nothing was changed. Rename or remove one of each pair on GitHub.`);
+				}
 				for (const rel of remoteSkippedPaths) skippedPaths.add(rel);
 				const activeFormats = localSupportedFormats(localFiles);
 				if (remoteManifest) assertCompatibleManifest(remoteManifest, activeFormats);
@@ -1713,6 +1799,16 @@ export function createSyncController(deps: SyncControllerDeps) {
 					heldJobs: waitingJobs,
 					localFormats: activeFormats,
 				});
+				const deletionAlarm = assessDeletions({
+					base: effectiveBase,
+					remoteDeletes: options.pullOnly ? new Set() : plan.remoteDeletes,
+					localDeletes: plan.localDeletes,
+					missingFolders,
+				});
+				if (deletionAlarm && latestState.safetyApproved !== deletionAlarm.fingerprint) {
+					throw new SafetyStopError(deletionAlarm.message, deletionAlarm.fingerprint);
+				}
+				if (latestState.safetyWarning || latestState.safetyApproved) writeState({ safetyWarning: null, safetyApproved: null });
 				for (const skipped of skippedPaths) {
 					const b = loadedBase.files.get(skipped);
 					if (b) plan.nextBase.set(skipped, b);
@@ -1933,6 +2029,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 					} else if (movedJobs.size > 0) {
 						localWrites = new Map([...plan.localWrites].filter(([rel]) => !movedJobs.has(rel)));
 					}
+					savePullBackup(localWrites, localDeletes, localFiles);
 					const applied: string[] = [];
 					try {
 						applyLocalChangesStaged(localWrites, localDeletes, applied);
@@ -2025,6 +2122,10 @@ export function createSyncController(deps: SyncControllerDeps) {
 				writeState({ publicRepoWarning: true, confirmedPublicRepo: null, lastError: null });
 				throw error;
 			}
+			if (error instanceof SafetyStopError) {
+				writeState({ safetyWarning: { message: error.message, fingerprint: error.fingerprint }, safetyApproved: null, lastError: null });
+				throw error;
+			}
 			const msg = error instanceof Error ? error.message : String(error);
 			writeState({
 				lastError: msg,
@@ -2050,7 +2151,7 @@ export function createSyncController(deps: SyncControllerDeps) {
 	async function checkRemoteAhead(signal?: AbortSignal): Promise<{ ahead: boolean }> {
 		const before = readState();
 		const creds = readCreds();
-		if (!creds.token || !before.repo || running || before.encryptionLocked || before.encryptionMismatch || before.publicRepoWarning || before.tokenInvalid) {
+		if (!creds.token || !before.repo || running || before.encryptionLocked || before.encryptionMismatch || before.publicRepoWarning || before.safetyWarning || before.tokenInvalid) {
 			return { ahead: before.remoteAhead };
 		}
 		const gh = signedInClient();
@@ -2454,6 +2555,16 @@ export function createSyncController(deps: SyncControllerDeps) {
 			return runSyncCore({ signal });
 		},
 
+		/** The learner looked at what a stopped sync was about to do and wants it done. The approval
+		 *  covers exactly that change: anything different stops again. */
+		async confirmSafetyStop(signal?: AbortSignal) {
+			assertNotSyncing();
+			const warning = readState().safetyWarning;
+			if (!warning) return runSyncCore({ signal });
+			writeState({ safetyApproved: warning.fingerprint, safetyWarning: null, lastError: null });
+			return runSyncCore({ signal });
+		},
+
 		clearNotes() {
 			notesClearedGeneration++;
 			return writeState({ lastResolutions: [], lastWarnings: [], lastError: null });
@@ -2513,7 +2624,7 @@ export async function beforeQuit(ctx: PluginLifecycleContext): Promise<void> {
 		oauthBase: process.env.LH_GITHUB_OAUTH_BASE,
 	});
 	const status = controller.getStatus();
-	if (!status.connected || !status.repo || !status.autoSync || status.encryptionLocked || status.encryptionMismatch || status.publicRepoWarning || status.tokenInvalid || status.busy) return;
+	if (!status.connected || !status.repo || !status.autoSync || status.encryptionLocked || status.encryptionMismatch || status.publicRepoWarning || status.safetyWarning || status.tokenInvalid || status.busy) return;
 	await controller.sync({ signal: ctx.signal, skipHold: true });
 }
 
@@ -2609,7 +2720,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const quietSync = createQuietScheduler(QUIET_SYNC_MS, async () => {
 		const st = controller.getStatus();
 		const requested = syncRequested;
-		if (ctx.signal.aborted || !st.connected || !st.repo || (!st.autoSync && !requested) || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.tokenInvalid) {
+		if (ctx.signal.aborted || !st.connected || !st.repo || (!st.autoSync && !requested) || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.safetyWarning || st.tokenInvalid) {
 			syncRequested = false;
 			return "done";
 		}
@@ -2627,7 +2738,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// Non-blocking background boot ETag check + live pull/push (never delays server boot).
 	const bootCheckPromise = (async () => {
 		const st = controller.getStatus();
-		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.tokenInvalid) return;
+		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.safetyWarning || st.tokenInvalid) return;
 		const { ahead } = await controller.checkRemoteAhead(ctx.signal);
 		if ((ahead || controller.hasPendingLocalChanges()) && !ctx.signal.aborted && !controller.getStatus().tokenInvalid) {
 			const res = await runControllerSync().catch(() => undefined);
@@ -2737,6 +2848,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	});
 	ctx.handle("accept-unencrypted", () => controller.acceptUnencryptedRemote(ctx.signal));
 	ctx.handle("accept-public-repo", () => controller.confirmPublicRepo(ctx.signal));
+	ctx.handle("confirm-safety-stop", () => controller.confirmSafetyStop(ctx.signal));
 	ctx.handle("clear-notes", () => controller.clearNotes());
 	ctx.handle("refresh-session", (input) => {
 		const r = record(input);
@@ -2759,7 +2871,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 	// Automatic bidirectional sync after the host settles idle (when host hooks are available).
 	const offIdle = hostControl?.onIdle(() => {
 		const st = controller.getStatus();
-		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.tokenInvalid) return;
+		if (ctx.signal.aborted || !st.connected || !st.repo || !st.autoSync || st.encryptionLocked || st.encryptionMismatch || st.publicRepoWarning || st.safetyWarning || st.tokenInvalid) return;
 		void runControllerSync().catch(() => { /* error recorded in state */ });
 	});
 
@@ -2777,7 +2889,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		void controller.checkRemoteAhead(ctx.signal).then(({ ahead }) => {
 			if (!ahead || ctx.signal.aborted) return;
 			const st = controller.getStatus();
-			if (st.autoSync && !st.encryptionLocked && !st.encryptionMismatch && !st.publicRepoWarning && !st.tokenInvalid && !st.busy) {
+			if (st.autoSync && !st.encryptionLocked && !st.encryptionMismatch && !st.publicRepoWarning && !st.safetyWarning && !st.tokenInvalid && !st.busy) {
 				void runControllerSync().then((res) => queueRetryIfDeferred(res)).catch(() => { /* recorded in state */ });
 			}
 		});

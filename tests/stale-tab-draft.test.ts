@@ -163,7 +163,30 @@ function createFakeGitHubServer() {
 		if (commitGet && method === "GET") {
 			const c = repo.commits.get(commitGet[1]!);
 			if (!c) return json(404, { message: "Commit not found" });
-			return json(200, { sha: commitGet[1], tree: { sha: c.treeSha }, parents: c.parents.map((sha) => ({ sha })) });
+			return json(200, { sha: commitGet[1], message: c.message, tree: { sha: c.treeSha }, parents: c.parents.map((sha) => ({ sha })) });
+		}
+
+		// Compare, like GitHub: how head relates to base; 404 when they share no history or base is unknown.
+		const compareMatch = /^\/compare\/([^.]+)\.\.\.([^/?]+)$/.exec(rest);
+		if (compareMatch && method === "GET") {
+			const [baseSha, headSha] = [decodeURIComponent(compareMatch[1]!), decodeURIComponent(compareMatch[2]!)];
+			if (!repo.commits.has(baseSha) || !repo.commits.has(headSha)) return json(404, { message: "Not Found" });
+			const ancestors = (start: string) => {
+				const seen = new Set<string>();
+				const queue = [start];
+				while (queue.length > 0) {
+					const sha = queue.pop()!;
+					if (seen.has(sha)) continue;
+					seen.add(sha);
+					queue.push(...(repo.commits.get(sha)?.parents ?? []));
+				}
+				return seen;
+			};
+			const ofHead = ancestors(headSha), ofBase = ancestors(baseSha);
+			const status = baseSha === headSha ? "identical" : ofHead.has(baseSha) ? "ahead" : ofBase.has(headSha) ? "behind"
+				: [...ofHead].some((sha) => ofBase.has(sha)) ? "diverged" : null;
+			if (!status) return json(404, { message: "No common ancestor between base and head." });
+			return json(200, { status });
 		}
 
 		return json(404, { message: `Unhandled ${method} ${rest}` });

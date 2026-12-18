@@ -298,7 +298,30 @@ function createFakeGitHubServer() {
 		if (commitGet && method === "GET") {
 			const c = repo.commits.get(commitGet[1]!);
 			if (!c) return json(404, { message: "Commit not found" });
-			return json(200, { sha: commitGet[1], tree: { sha: c.treeSha }, parents: c.parents.map((sha) => ({ sha })) });
+			return json(200, { sha: commitGet[1], message: c.message, tree: { sha: c.treeSha }, parents: c.parents.map((sha) => ({ sha })) });
+		}
+
+		// Compare, like GitHub: how head relates to base; 404 when they share no history or base is unknown.
+		const compareMatch = /^\/compare\/([^.]+)\.\.\.([^/?]+)$/.exec(rest);
+		if (compareMatch && method === "GET") {
+			const [baseSha, headSha] = [decodeURIComponent(compareMatch[1]!), decodeURIComponent(compareMatch[2]!)];
+			if (!repo.commits.has(baseSha) || !repo.commits.has(headSha)) return json(404, { message: "Not Found" });
+			const ancestors = (start: string) => {
+				const seen = new Set<string>();
+				const queue = [start];
+				while (queue.length > 0) {
+					const sha = queue.pop()!;
+					if (seen.has(sha)) continue;
+					seen.add(sha);
+					queue.push(...(repo.commits.get(sha)?.parents ?? []));
+				}
+				return seen;
+			};
+			const ofHead = ancestors(headSha), ofBase = ancestors(baseSha);
+			const status = baseSha === headSha ? "identical" : ofHead.has(baseSha) ? "ahead" : ofBase.has(headSha) ? "behind"
+				: [...ofHead].some((sha) => ofBase.has(sha)) ? "diverged" : null;
+			if (!status) return json(404, { message: "No common ancestor between base and head." });
+			return json(200, { status });
 		}
 
 		return json(404, { message: `Unhandled ${method} ${rest}` });
@@ -5519,5 +5542,123 @@ describe("one lesson answered on two computers", () => {
 				b.cleanup();
 			}
 		});
+	});
+});
+
+describe("fork safety guards", () => {
+	const chat = (id: string) => JSON.stringify({ id, title: id, messages: [{ id: "m1", role: "user", content: "hi" }] });
+
+	async function twoSyncedDevices(chats: number) {
+		const server = createFakeGitHubServer();
+		const a = makeDevice("A", server), b = makeDevice("B", server);
+		await a.ctrl.connectPat("tok_a");
+		await a.ctrl.createAndLinkRepo("safety");
+		for (let i = 0; i < chats; i++) a.write(`chats/c${i}.json`, chat(`c${i}`));
+		await a.ctrl.sync();
+		await b.ctrl.connectPat("tok_b");
+		await b.ctrl.linkExistingRepo("alice/safety");
+		await b.ctrl.sync();
+		return { server, a, b };
+	}
+
+	it("stops when the chats folder is missing instead of deleting every chat on GitHub, then does it once confirmed", async () => {
+		const { server, a, b } = await twoSyncedDevices(4);
+		try {
+			fs.rmSync(path.join(a.learningDir, "chats"), { recursive: true, force: true });
+			await assert.rejects(a.ctrl.sync(), /Sync stopped before deleting anything: the folder chats\/ is missing/);
+			assert.equal([...server.headFiles("alice", "safety").keys()].filter((k) => k.startsWith("chats/")).length, 4, "GitHub keeps every chat");
+			assert.ok(a.ctrl.getStatus().safetyWarning, "the warning waits for the learner");
+			await b.ctrl.sync();
+			assert.ok(b.read("chats/c0.json"), "the other computer keeps its chats");
+
+			const res = await a.ctrl.confirmSafetyStop();
+			assert.equal(res.status, "synced");
+			assert.equal([...server.headFiles("alice", "safety").keys()].filter((k) => k.startsWith("chats/")).length, 0);
+			assert.equal(a.ctrl.getStatus().safetyWarning, null);
+			assert.equal(a.ctrl.getStatus().safetyApproved, null, "the approval is used up");
+		} finally {
+			a.cleanup();
+			b.cleanup();
+		}
+	});
+
+	it("stops before a pull deletes most chats here, and keeps a backup of what a pull replaces", async () => {
+		const { a, b } = await twoSyncedDevices(12);
+		try {
+			for (let i = 0; i < 11; i++) a.remove(`chats/c${i}.json`);
+			// A deletes on purpose, so A confirms; B still has to confirm the same for itself.
+			await assert.rejects(a.ctrl.sync(), /would (delete 11 of 12 files|empty chats\/) on GitHub/);
+			await a.ctrl.confirmSafetyStop();
+			await assert.rejects(b.ctrl.sync(), /on this computer/);
+			assert.ok(b.read("chats/c0.json"), "nothing was deleted here yet");
+			await b.ctrl.confirmSafetyStop();
+			assert.equal(b.read("chats/c0.json"), null);
+			const backups = path.join(b.pluginDataDir, "backups");
+			const pull = fs.readdirSync(backups).find((n) => n.startsWith("pull-"));
+			assert.ok(pull, "a pull backup exists");
+			assert.ok(fs.existsSync(path.join(backups, pull, "chats", "c0.json")), "the deleted chat is in the backup");
+		} finally {
+			a.cleanup();
+			b.cleanup();
+		}
+	});
+
+	it("does not stop for ordinary deletions", async () => {
+		const { a, b } = await twoSyncedDevices(12);
+		try {
+			a.remove("chats/c0.json");
+			a.remove("chats/c1.json");
+			assert.equal((await a.ctrl.sync()).status, "synced");
+			assert.equal((await b.ctrl.sync()).status, "synced");
+			assert.equal(b.read("chats/c0.json"), null);
+		} finally {
+			a.cleanup();
+			b.cleanup();
+		}
+	});
+
+	it("stops when the history on GitHub was rewritten, and changes nothing here", async () => {
+		const { server, a, b } = await twoSyncedDevices(3);
+		try {
+			// Someone force-pushes a new history that keeps only the manifest.
+			const repo = server.repos.get("alice/safety")!;
+			const head = repo.refs.get("main")!;
+			const tree = new Map(repo.trees.get(repo.commits.get(head)!.treeSha)!);
+			for (const rel of [...tree.keys()]) if (rel.startsWith("chats/")) tree.delete(rel);
+			repo.trees.set("forged-tree", tree);
+			repo.commits.set("forged-commit", { treeSha: "forged-tree", parents: [], message: "forged" });
+			repo.refs.set("main", "forged-commit");
+			repo.etags.set("main", `"etag-forged"`);
+
+			await assert.rejects(b.ctrl.sync(), /history on GitHub was rewritten/);
+			assert.ok(b.read("chats/c0.json") && b.read("chats/c1.json") && b.read("chats/c2.json"), "nothing deleted here");
+			// Even once the learner confirms the new history, emptying chats/ asks again.
+			await assert.rejects(b.ctrl.confirmSafetyStop(), /would empty chats\/ on this computer/);
+			assert.ok(b.read("chats/c0.json"));
+		} finally {
+			a.cleanup();
+			b.cleanup();
+		}
+	});
+
+	it("refuses files on GitHub that differ from local ones only in letter case", async () => {
+		const { server, a, b } = await twoSyncedDevices(1);
+		try {
+			const repo = server.repos.get("alice/safety")!;
+			const head = repo.refs.get("main")!;
+			const tree = new Map(repo.trees.get(repo.commits.get(head)!.treeSha)!);
+			const body = Buffer.from(chat("C0"));
+			const blobSha = createHash("sha1").update(body).digest("hex");
+			repo.blobs.set(blobSha, body);
+			tree.set("chats/C0.json", blobSha);
+			repo.trees.set("case-tree", tree);
+			repo.commits.set("case-commit", { treeSha: "case-tree", parents: [head], message: "case" });
+			repo.refs.set("main", "case-commit");
+			repo.etags.set("main", `"etag-case"`);
+			await assert.rejects(b.ctrl.sync(), /differ from files here only in letter case/);
+		} finally {
+			a.cleanup();
+			b.cleanup();
+		}
 	});
 });
